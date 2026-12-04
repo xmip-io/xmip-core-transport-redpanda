@@ -4,7 +4,7 @@ Redpanda transport: the Kafka wire protocol to a Redpanda broker, secured as
 the kafka technology secures it (TLS, SASL PLAIN and SCRAM), with the Admin
 API — brokers, cluster configuration, maintenance — consulted before a
 Location takes work. A technology of
-[xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+[xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 A connection to a broker is secured by the kafka technology's settings and
 code, the same for both (`kafka::Security`; since 2026-12-04): `tls` connects
@@ -20,7 +20,7 @@ A Receive Location fetches on a connection to the partition's leader, found and 
 
 A fetched record is handed up once and acknowledged after the runtime's whole receive cycle, by the kafka technology's `Reading` (a Fetch's records below the offset asked for skipped, the next fetch reading past what was handed up; until 2026-11-09 this crate fetched from the cursor and handed those up again): `Accepted` moves the cursor past the record where the cursor stands at it, `Refused` moves it the same way, since a log has no place to reject a record into and a refused record is not read again, `Failed` leaves it, and the failed record and those after it are fetched again — at least once, never a skip. No consumer group is kept, so the acknowledgement is an in-memory step with no broker round trip. Until 2026-10-02 a fetch moved the cursor past what it fetched.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 A Send Location produces to the topic its `topic` setting names, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::on_server` reads as that topic. A target naming another still wins — `invoices`, or `redpanda://host:9092/invoices` (ADR-0064, amendment 2026-11-10).
 
@@ -35,4 +35,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

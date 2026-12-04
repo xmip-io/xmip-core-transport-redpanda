@@ -3,7 +3,7 @@ name = "xmip-core-transport-redpanda"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-redpanda"
+repository = "https://github.com/xmip-io/xmip-core-transport-redpanda"
 description = "Redpanda transport: the Kafka wire protocol to a Redpanda broker, secured as the kafka technology secures it (TLS, SASL PLAIN and SCRAM), with the Admin API — brokers, cluster configuration, maintenance — consulted before a Location takes work. A xmip-core-transport technology."
 publish.workspace = true
 
