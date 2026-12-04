@@ -1,6 +1,8 @@
 //! This technology's declaration: the transport guide's "The declaration",
-//! `module/core/capability/transport/doc/adding-a-transport.md`. Nothing here
-//! is the kafka technology's: Redpanda rides on Kafka in its code alone.
+//! `module/core/capability/transport/doc/adding-a-transport.md`. What
+//! secures a connection to a broker is the kafka technology's declaration,
+//! said once for both (`kafka::declaration::SECURITY`); until 2026-12-04
+//! nothing here was kafka's.
 
 use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 
@@ -64,6 +66,10 @@ pub const SETTINGS: &Settings = &Settings {
             "How long a broker that stops mid-message is waited on; unbounded when \
              left out.",
         ),
+        kafka::declaration::TLS,
+        kafka::declaration::TLS_NAME,
+        kafka::declaration::SASL,
+        kafka::declaration::USER,
     ],
 };
 

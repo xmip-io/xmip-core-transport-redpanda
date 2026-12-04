@@ -14,8 +14,10 @@
 //! fetch made twice.
 //!
 //! Neither crate creates topics; a topic that is not there is the broker's
-//! to create on first use, or the operator's. TLS and SASL are the transport
-//! capability's, per ADR-0033.
+//! to create on first use, or the operator's. A connection is secured as
+//! the kafka technology secures it, by the same settings and the same code
+//! (`kafka::Security`): TLS, Xmip's own, presenting a Party's or Xmip's own
+//! certificate, and a SASL login by PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512.
 //!
 //! The origin URI carries what the fetch knew:
 //! `redpanda://broker/orders/0?offset=41`. A send target is
@@ -34,12 +36,14 @@ pub mod declaration;
 #[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
 pub use admin::{Admin, AdminRequest, AdminSession, Broker, ConfigStatus};
 #[cfg(feature = "default")]
-pub use kafka::{Client, Event, Reading, Record, Session, TopicMetadata};
+pub use kafka::{Client, Event, Reading, Record, Security, Session, TopicMetadata};
 #[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
@@ -69,12 +73,15 @@ pub struct RedpandaTransport {
     producers: Pool<Client>,
     /// The connection a receive fetches on, as kafka's.
     fetchers: Pool<Client>,
+    /// How every connection is secured, and the identity it presents, as
+    /// kafka's.
+    security: Arc<Security>,
 }
 
 #[cfg(feature = "default")]
 impl RedpandaTransport {
     /// Speak to the broker at `broker` about `topic`, partition 0, reading
-    /// from its beginning.
+    /// from its beginning, in the clear.
     #[must_use]
     pub fn new(broker: impl Into<String>, topic: impl Into<String>) -> Self {
         Self {
@@ -88,7 +95,15 @@ impl RedpandaTransport {
             timeout: None,
             producers: Pool::new(),
             fetchers: Pool::new(),
+            security: Arc::new(Security::plain(env!("CARGO_PKG_NAME"))),
         }
+    }
+
+    /// Every connection secured as `security` says.
+    #[must_use]
+    pub fn secured_by(mut self, security: Security) -> Self {
+        self.security = Arc::new(security);
+        self
     }
 
     /// Consult the Admin API at `address`, `host:9644`, before receiving,
@@ -134,7 +149,13 @@ impl RedpandaTransport {
     /// # Errors
     /// Where no broker could be reached or the topic has no leader.
     pub fn connect(&self) -> Result<Client> {
-        Client::to_leader(&self.broker, &self.topic, &self.client, self.timeout)
+        Client::to_leader(
+            &self.broker,
+            &self.topic,
+            &self.client,
+            self.timeout,
+            &self.security,
+        )
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -252,7 +273,7 @@ impl RedpandaTransport {
         let (broker, topic) = self.resolve(target);
         self.producers.exchange(
             broker,
-            || Client::connect(broker, &self.client, self.timeout),
+            || Client::secured(broker, &self.client, self.timeout, &self.security),
             |client| {
                 client
                     .produce(topic, self.partition, key.map(str::as_bytes), bytes)
@@ -277,7 +298,8 @@ impl Configured for RedpandaTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        let mut transport = Self::new(address, settings.text("topic"));
+        let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
+        let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
         if let Some(partition) = settings.optional_integer("partition") {
             let partition = i32::try_from(partition)
                 .map_err(|_| TransportError::permanent("the partition is out of range"))?;
@@ -298,10 +320,28 @@ impl Configured for RedpandaTransport {
         Ok(transport)
     }
 
+    /// What kafka presents, presented the same way (`kafka::Security`).
+    const FRAMES: &'static [transport::Frame] = kafka::KafkaTransport::FRAMES;
+
+    /// The Location's own secret, in the SASL mechanism its `sasl` names,
+    /// as kafka's (`kafka::Security::own`).
+    fn own(&self) -> Vec<transport::Form> {
+        self.security.own()
+    }
+
+    /// Kept for every connection, its secrets read as each connects.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        let security = Arc::unwrap_or_clone(self.security).presenting(presenting)?;
+        self.security = Arc::new(security);
+        Ok(self)
+    }
+
     /// The Admin API's connections, an HTTP/2 one's frames in a span
-    /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16), and
+    /// a session's renewal.
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.admin = self.admin.map(|admin| admin.timed_by(clock));
+        self.security = Arc::new(Arc::unwrap_or_clone(self.security).timed_by(clock));
         self
     }
 }
@@ -383,6 +423,43 @@ mod tests {
             panic!("the topic is required");
         };
         assert!(refused.message.contains("\"topic\""), "{refused}");
+    }
+
+    #[test]
+    fn a_connection_is_secured_by_the_settings_kafka_declares_and_read_as_kafka_reads_them() {
+        use xcore::settings::Given;
+        let declared = |name: &str| {
+            RedpandaTransport::SETTINGS
+                .settings
+                .iter()
+                .any(|setting| setting.name == name)
+        };
+        for security in kafka::declaration::SECURITY {
+            assert!(declared(security.name), "{}", security.name);
+        }
+        assert_eq!(RedpandaTransport::FRAMES, kafka::KafkaTransport::FRAMES);
+        let given = |sasl: &str| {
+            [
+                ("topic".to_string(), Given::Text("orders".to_string())),
+                ("sasl".to_string(), Given::Text(sasl.to_string())),
+                ("user".to_string(), Given::Text("orders".to_string())),
+            ]
+        };
+        let built = RedpandaTransport::open("broker:9092", Applies::Send, &given("SCRAM-SHA-512"))
+            .expect("configured");
+        assert_eq!(built.security.protocol(), "SASL_PLAINTEXT");
+        assert_eq!(
+            built.own(),
+            [transport::Form::new(
+                transport::Frame::Sasl,
+                "SCRAM-SHA-512"
+            )]
+        );
+        let Err(refused) = RedpandaTransport::open("broker:9092", Applies::Send, &given("GSSAPI"))
+        else {
+            panic!("a mechanism kafka does not list is refused");
+        };
+        assert!(refused.message.contains("GSSAPI"), "{refused}");
     }
 
     #[test]

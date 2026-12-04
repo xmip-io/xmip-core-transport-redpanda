@@ -1,9 +1,18 @@
 # xmip-core-transport-redpanda
 
-Redpanda transport: the Kafka wire protocol to a Redpanda broker, with the
-Admin API — brokers, cluster configuration, maintenance — consulted before a
+Redpanda transport: the Kafka wire protocol to a Redpanda broker, secured as
+the kafka technology secures it (TLS, SASL PLAIN and SCRAM), with the Admin
+API — brokers, cluster configuration, maintenance — consulted before a
 Location takes work. A technology of
 [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+
+A connection to a broker is secured by the kafka technology's settings and
+code, the same for both (`kafka::Security`; since 2026-12-04): `tls` connects
+in Xmip's TLS and presents a Party's or Xmip's own certificate where the
+broker asks, and `sasl` logs in by PLAIN (over TLS alone), SCRAM-SHA-256 or
+SCRAM-SHA-512, presenting the Location's secret or its Party's password, and
+again before the session's lifetime ends. Its `tls` feature is kafka's,
+turned on through it. The Admin API's own security is not yet spoken.
 
 A Send Location produces on a connection kept per broker (`transport::Pool`). The Admin API is asked on the http technology's kept connections (`endpoint::Connections`) and its status judged by that technology's one rule (`status::judge`); until 2026-09-27 it opened a connection a call and carried a 5xx rule of its own.
 
@@ -21,7 +30,7 @@ A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`; built 2
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `topic`, `partition`, `offset`, `admin`, `node` and `timeout`, and `SCHEMES`, `redpanda`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the kafka technology it speaks Kafka through, the http technology the Admin API is asked on, and `serde_json` — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a Redpanda Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `topic`, `partition`, `offset`, `admin`, `node`, `timeout`, and the four that secure a connection, `tls`, `tls_name`, `sasl` and `user`, which are the kafka technology's declaration (`kafka::declaration::SECURITY`), said once for both; and `SCHEMES`, `redpanda`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more, the kafka technology's declaration with them: its code and every crate the code is built on — the kafka technology's code it speaks Kafka through, the http technology the Admin API is asked on, and `serde_json` — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a Redpanda Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
 
 ## Verification
 
