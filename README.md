@@ -1,36 +1,49 @@
 # xmip-core-transport-redpanda
 
-Redpanda transport: the Kafka wire protocol to a Redpanda broker, secured as
-the kafka technology secures it (TLS, SASL PLAIN and SCRAM), with the Admin
-API — brokers, cluster configuration, maintenance — consulted before a
-Location takes work. A technology of
-[xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Redpanda transport: the Kafka wire protocol to a Redpanda broker, one record one Stream as in the kafka technology. A Receive Location fetches on from its cursor, from the leader of the topic's partition 0 whatever its partition (open problem 305); a Send Location produces to a topic. The client, the far end and the security are the kafka technology's, so the protocol is written once; what is Redpanda's own is its Admin API, consulted before a Receive Location takes work. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A connection to a broker is secured by the kafka technology's settings and
-code, the same for both (`kafka::Security`; since 2026-12-04): `tls` connects
-in Xmip's TLS and presents a Party's or Xmip's own certificate where the
-broker asks, and `sasl` logs in by PLAIN (over TLS alone), SCRAM-SHA-256 or
-SCRAM-SHA-512, presenting the Location's secret or its Party's password, and
-again before the session's lifetime ends. Its `tls` feature is kafka's,
-turned on through it. The Admin API's own security is not yet spoken.
+## The Admin API
 
-A Send Location produces on a connection kept per broker (`transport::Pool`). The Admin API is asked on the http technology's kept connections (`endpoint::Connections`) and its status judged by that technology's one rule (`status::judge`); until 2026-09-27 it opened a connection a call and carried a 5xx rule of its own.
+Redpanda's Admin API, on port 9644, says which brokers there are, whether each is alive or in maintenance, and the cluster configuration's status. A Receive Location whose `admin` setting names it asks before each receive whether its `node` is taking work, since a broker being drained hands its leadership away and a fetch made then is a fetch made twice: a node draining or not alive fails the receive as retryable, and a node the API does not know as permanent. It is asked as JSON (JavaScript Object Notation) over the Hypertext Transfer Protocol (HTTP/1.1) on the http technology's kept connections (`endpoint::Connections`), its status judged by that technology's rule (`status::judge`), in the clear and presenting nothing (open problem 310). `AdminSession` answers the three calls from memory, so a test and the System Tests can stand in for a broker.
 
-A Receive Location fetches on a connection to the partition's leader, found and connected on its first receive and kept; the Admin API is still asked before each receive, since whether a node is in maintenance is what it says now. Until 2026-09-28 every receive asked for metadata and connected. The leader is found by the kafka technology's `Client::to_leader`; until 2026-09-28 this crate carried a copy of it.
+Neither this crate nor the kafka technology creates topics: a topic that is not there is the broker's to create on first use, or the operator's.
 
-A fetched record is handed up once and acknowledged after the runtime's whole receive cycle, by the kafka technology's `Reading` (a Fetch's records below the offset asked for skipped, the next fetch reading past what was handed up; until 2026-11-09 this crate fetched from the cursor and handed those up again): `Accepted` moves the cursor past the record where the cursor stands at it, `Refused` moves it the same way, since a log has no place to reject a record into and a refused record is not read again, `Failed` leaves it, and the failed record and those after it are fetched again — at least once, never a skip. No consumer group is kept, so the acknowledgement is an in-memory step with no broker round trip. Until 2026-10-02 a fetch moved the cursor past what it fetched.
+## Sending and receiving
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A Send Location produces on a connection kept per broker (`transport::Pool`), to the topic its `topic` setting names, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::on_server` reads as that topic. A target naming another still wins — `invoices`, or `redpanda://host:9092/invoices`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net) (ADR-0064, amendment 2026-11-10).
 
-A Send Location produces to the topic its `topic` setting names, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::on_server` reads as that topic. A target naming another still wins — `invoices`, or `redpanda://host:9092/invoices` (ADR-0064, amendment 2026-11-10).
+A Receive Location fetches on a connection to the partition's leader, found by the kafka technology's `Client::to_leader` on its first receive and kept; a connection the broker closed is replaced, and the leader asked again.
+
+## Acknowledgement
+
+A fetched record is handed up once and acknowledged after the runtime's whole receive cycle by the kafka technology's `Reading`, as [its README](https://github.com/xmip-io/xmip-core-transport-kafka) says: `Accepted` and `Refused` move the cursor past the record where the cursor stands at it, and `Failed` leaves it, so the failed record and those after it are fetched again, at least once and never skipped. No consumer group is kept, so the acknowledgement is an in-memory step with no broker round trip.
 
 ## The deduplication key
 
-A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`; built 2026-10-04) carries the Journey's identifier as the record's key, as the kafka technology does, the same on every attempt on one Journey: what a consumer recognizes a repeat by and what a compacted topic keeps one record of, Redpanda appending a repeated record as Kafka does. An unkeyed `send` writes a null key.
+A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`) carries the Journey's identifier as the record's key, as the kafka technology does, the same on every attempt on one Journey: what a consumer recognizes a repeat by and what a compacted topic keeps one record of, Redpanda appending a repeated record as Kafka does. An unkeyed `send` writes a null key.
+
+## Security
+
+- **The wire.** Xmip's TLS (Transport Layer Security, `xmip-core-library-tls`) on receive and on send where `tls` is on, by the kafka technology's settings and code (`kafka::Security`); its `tls` feature is turned on through this crate's, which `xmip-service` links. In the clear where `tls` is off. The Admin API is asked in the clear, over `http://`.
+- **What it presents.** What the kafka technology presents, the same way (`Configured::FRAMES` is kafka's): a Party's or Xmip's own certificate where the broker asks for one, and a Simple Authentication and Security Layer (SASL) login by PLAIN, over TLS alone, or by the Salted Challenge Response Authentication Mechanism (SCRAM), SCRAM-SHA-256 or SCRAM-SHA-512. The login presents the Location's own `secret`, in the form `sasl` names (`Configured::own`), or its Party's `password` identity (ADR-0019 clause 3), and logs in again before a session lifetime the broker answers runs out. To the Admin API it presents nothing.
+- **Not spoken yet.** SASL OAUTHBEARER, waiting for the owner, and GSSAPI (Kerberos), both of which Redpanda offers; and the Admin API's TLS and its basic or OpenID Connect authentication (open problem 278).
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `topic`, `partition`, `offset`, `admin`, `node`, `timeout`, and the four that secure a connection, `tls`, `tls_name`, `sasl` and `user`, which are the kafka technology's declaration (`kafka::declaration::SECURITY`), said once for both; and `SCHEMES`, `redpanda`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more, the kafka technology's declaration with them: its code and every crate the code is built on — the kafka technology's code it speaks Kafka through, the http technology the Admin API is asked on, and `serde_json` — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a Redpanda Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `redpanda`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The four that secure a connection, `tls`, `tls_name`, `sasl` and `user`, are the kafka technology's declaration (`kafka::declaration::SECURITY`), said once for both and taken through kafka's own `declaration` feature.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `topic` | both | required | the topic fetched, and produced to where a target names none |
+| `partition` | both | optional | the partition read and written; 0 when left out |
+| `offset` | receive | optional | the offset fetching starts from; the beginning when left out |
+| `admin` | receive | optional | the Admin API's address, `host:9644`; not consulted when left out |
+| `node` | receive | optional | this broker's node number in the Admin API; 0 when left out |
+| `timeout` | both | optional | how long a broker stopping mid-message is waited on |
+| `tls` | both | `false` | whether every connection is in Xmip's TLS |
+| `tls_name` | both | optional | the name the broker's certificate must carry |
+| `sasl` | both | optional | the SASL mechanism a connection logs in by |
+| `user` | both | optional | the user PLAIN and SCRAM log in as |
 
 ## Verification
 
