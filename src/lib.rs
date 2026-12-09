@@ -398,15 +398,15 @@ mod tests {
 
     #[test]
     fn redpanda_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(RedpandaTransport::SETTINGS.problems(), Vec::<String>::new());
+        use xcore::settings::{Given, given};
+        RedpandaTransport::SETTINGS.assert_sound();
         let given = [
-            ("topic".to_string(), Given::Text("orders".to_string())),
+            given("topic", "orders"),
             ("partition".to_string(), Given::Integer(3)),
             ("offset".to_string(), Given::Integer(41)),
-            ("admin".to_string(), Given::Text("broker:9644".to_string())),
+            given("admin", "broker:9644"),
             ("node".to_string(), Given::Integer(2)),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
+            given("timeout", "2s"),
         ];
         let built =
             RedpandaTransport::open("broker:9092", Applies::Receive, &given).expect("configured");
@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn a_connection_is_secured_by_the_settings_kafka_declares_and_read_as_kafka_reads_them() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let declared = |name: &str| {
             RedpandaTransport::SETTINGS
                 .settings
@@ -438,15 +438,16 @@ mod tests {
             assert!(declared(security.name), "{}", security.name);
         }
         assert_eq!(RedpandaTransport::FRAMES, kafka::KafkaTransport::FRAMES);
-        let given = |sasl: &str| {
+        let logging_in = |sasl: &str| {
             [
-                ("topic".to_string(), Given::Text("orders".to_string())),
-                ("sasl".to_string(), Given::Text(sasl.to_string())),
-                ("user".to_string(), Given::Text("orders".to_string())),
+                given("topic", "orders"),
+                given("sasl", sasl),
+                given("user", "orders"),
             ]
         };
-        let built = RedpandaTransport::open("broker:9092", Applies::Send, &given("SCRAM-SHA-512"))
-            .expect("configured");
+        let built =
+            RedpandaTransport::open("broker:9092", Applies::Send, &logging_in("SCRAM-SHA-512"))
+                .expect("configured");
         assert_eq!(built.security.protocol(), "SASL_PLAINTEXT");
         assert_eq!(
             built.own(),
@@ -455,7 +456,8 @@ mod tests {
                 "SCRAM-SHA-512"
             )]
         );
-        let Err(refused) = RedpandaTransport::open("broker:9092", Applies::Send, &given("GSSAPI"))
+        let Err(refused) =
+            RedpandaTransport::open("broker:9092", Applies::Send, &logging_in("GSSAPI"))
         else {
             panic!("a mechanism kafka does not list is refused");
         };
@@ -464,15 +466,12 @@ mod tests {
 
     #[test]
     fn a_send_location_produces_to_its_topic_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = RedpandaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let location = format!("redpanda://{address}");
         let near = std::thread::spawn(move || {
-            let given = [
-                ("topic".to_string(), Given::Text("orders".to_string())),
-                ("timeout".to_string(), Given::Text("2s".to_string())),
-            ];
+            let given = [given("topic", "orders"), given("timeout", "2s")];
             let near = RedpandaTransport::open(&location, Applies::Send, &given)?;
             near.send(RedpandaTransport::own_target(&location), b"own")?;
             near.send("invoices", b"other")
