@@ -24,7 +24,7 @@ pub const SETTINGS: &Settings = &Settings {
             name: "partition",
             kind: Kind::Integer {
                 minimum: 0,
-                maximum: 2_147_483_647,
+                maximum: i32::MAX as i64,
             },
             presence: Presence::Optional,
             meaning: "The partition read and written; partition 0 when left out.",

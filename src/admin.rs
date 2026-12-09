@@ -45,6 +45,15 @@ pub struct ConfigStatus {
     pub invalid: Vec<String>,
 }
 
+/// Whether a broker goes into maintenance or comes out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maintenance {
+    /// Drained: its leadership handed away, no work taken (`PUT`).
+    Enter,
+    /// Back to taking work (`DELETE`).
+    Leave,
+}
+
 /// The client's side: the API's address read once, and the connections
 /// kept to it between calls.
 #[derive(Debug)]
@@ -98,8 +107,9 @@ impl Admin {
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
-                draining: b["maintenance_status"]["draining"]
-                    .as_bool()
+                draining: b
+                    .pointer("/maintenance_status/draining")
+                    .and_then(Value::as_bool)
                     .unwrap_or(false),
             })
             .collect())
@@ -135,8 +145,11 @@ impl Admin {
     ///
     /// # Errors
     /// Where the API could not be reached or refused.
-    pub fn maintenance(&self, node_id: i64, enable: bool) -> Result<()> {
-        let method = if enable { "PUT" } else { "DELETE" };
+    pub fn maintenance(&self, node_id: i64, maintenance: Maintenance) -> Result<()> {
+        let method = match maintenance {
+            Maintenance::Enter => "PUT",
+            Maintenance::Leave => "DELETE",
+        };
         self.call(method, &format!("/v1/brokers/{node_id}/maintenance"))
             .map(|_| ())
     }
@@ -308,11 +321,11 @@ mod tests {
         let client = std::thread::spawn(move || {
             let admin = Admin::new(&address, Some(secs(2)))?;
             let before = admin.brokers()?;
-            admin.maintenance(0, true)?;
+            admin.maintenance(0, Maintenance::Enter)?;
             let during = admin.brokers()?;
-            admin.maintenance(0, false)?;
+            admin.maintenance(0, Maintenance::Leave)?;
             let status = admin.cluster_config_status()?;
-            let missing = admin.maintenance(9, true);
+            let missing = admin.maintenance(9, Maintenance::Enter);
             Ok::<_, TransportError>((before, during, status, missing))
         });
         let mut session = AdminSession::new(Some(secs(2)));

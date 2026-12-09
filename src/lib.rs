@@ -1,4 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "a Party's bytes are read checked; a test indexes what it built"
+    )
+)]
 
 //! Streams that arrive as Redpanda records, a record a Stream as in the
 //! kafka technology.
@@ -41,7 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "default")]
-pub use admin::{Admin, AdminRequest, AdminSession, Broker, ConfigStatus};
+pub use admin::{Admin, AdminRequest, AdminSession, Broker, ConfigStatus, Maintenance};
 #[cfg(feature = "default")]
 pub use kafka::{Client, Event, Reading, Record, Security, Session, TopicMetadata};
 #[cfg(feature = "default")]
@@ -133,7 +141,7 @@ impl RedpandaTransport {
 
     /// Start reading from this offset rather than the beginning.
     #[must_use]
-    pub fn from_offset(self, offset: i64) -> Self {
+    pub fn reading_from(self, offset: i64) -> Self {
         self.reading.set(offset);
         self
     }
@@ -214,6 +222,28 @@ impl RedpandaTransport {
         let named = Target::naming_server(Self::SCHEMES, target);
         destination::on_server(target, named, (&self.broker, &self.topic))
     }
+
+    /// The one send, as kafka's.
+    fn produce(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
+        let (broker, topic) = self.resolve(target);
+        self.producers.exchange(
+            broker,
+            || Client::secured(broker, &self.client, self.timeout, &self.security),
+            |client| {
+                client
+                    .produce(topic, self.partition, key.map(str::as_bytes), bytes)
+                    .map(|_| ())
+            },
+        )
+    }
+
+    /// Both ends on this machine: an ephemeral local port, the loopback
+    /// timeout, one topic called `probe`. The Admin API is not consulted; a
+    /// send never does.
+    #[must_use]
+    pub fn loopback() -> Self {
+        Self::new("127.0.0.1:0", "probe").timing_out_after(LOOPBACK_TIMEOUT)
+    }
 }
 
 #[cfg(feature = "default")]
@@ -268,23 +298,6 @@ impl Transport for RedpandaTransport {
 }
 
 #[cfg(feature = "default")]
-impl RedpandaTransport {
-    /// The one send, as kafka's.
-    fn produce(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
-        let (broker, topic) = self.resolve(target);
-        self.producers.exchange(
-            broker,
-            || Client::secured(broker, &self.client, self.timeout, &self.security),
-            |client| {
-                client
-                    .produce(topic, self.partition, key.map(str::as_bytes), bytes)
-                    .map(|_| ())
-            },
-        )
-    }
-}
-
-#[cfg(feature = "default")]
 impl Configured for RedpandaTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
@@ -302,12 +315,19 @@ impl Configured for RedpandaTransport {
         let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
         let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
         if let Some(partition) = settings.optional_integer("partition") {
-            let partition = i32::try_from(partition)
-                .map_err(|_| TransportError::permanent("the partition is out of range"))?;
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "configuration is refused in words, the partition named, never a panic"
+            )]
+            let partition = i32::try_from(partition).map_err(|_| {
+                TransportError::permanent(format!(
+                    "partition {partition} is past what Kafka numbers"
+                ))
+            })?;
             transport = transport.on_partition(partition);
         }
         if let Some(offset) = settings.optional_integer("offset") {
-            transport = transport.from_offset(offset);
+            transport = transport.reading_from(offset);
         }
         if let Some(node) = settings.optional_integer("node") {
             transport = transport.on_node(node);
@@ -344,17 +364,6 @@ impl Configured for RedpandaTransport {
         self.admin = self.admin.map(|admin| admin.timed_by(clock));
         self.security = Arc::new(Arc::unwrap_or_clone(self.security).timed_by(clock));
         self
-    }
-}
-
-#[cfg(feature = "default")]
-impl RedpandaTransport {
-    /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, one topic called `probe`. The Admin API is not consulted; a
-    /// send never does.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "probe").timing_out_after(LOOPBACK_TIMEOUT)
     }
 }
 
@@ -496,7 +505,7 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let near = std::thread::spawn(move || {
             let near = RedpandaTransport::new(address.clone(), "orders")
-                .from_offset(1)
+                .reading_from(1)
                 .timing_out_after(secs(2));
             near.send(&format!("redpanda://{address}/orders"), b"produced")?;
             near.send(&format!("{address}/orders"), b"again")?;
@@ -633,7 +642,7 @@ mod tests {
                     record.taken()?;
                     arrived += 1;
                 }
-                Ok::<_, transport::TransportError>(arrived)
+                Ok::<_, TransportError>(arrived)
             });
             // One connection for every fetch: one session accepted.
             let mut session = far_end
@@ -662,8 +671,8 @@ mod tests {
         let arrived = loopback.round(b"record").expect("round");
         assert_eq!(arrived.bytes, b"record");
         assert!(arrived.origin_uri.ends_with("/probe/0?offset=0"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]
