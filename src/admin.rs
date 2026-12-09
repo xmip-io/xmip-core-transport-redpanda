@@ -47,6 +47,7 @@ pub struct ConfigStatus {
 
 /// The client's side: the API's address read once, and the connections
 /// kept to it between calls.
+#[derive(Debug)]
 pub struct Admin {
     endpoint: Endpoint,
     timeout: Option<Duration>,
@@ -170,6 +171,7 @@ pub struct AdminRequest {
 
 /// The API's side, from memory: one cluster of brokers, each in or out of
 /// maintenance as the requests leave it.
+#[derive(Debug)]
 pub struct AdminSession {
     brokers: Vec<Broker>,
     config_version: i64,
@@ -344,7 +346,8 @@ mod tests {
             ] {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut sink = [0u8; 1024];
-                let _ = stream.read(&mut sink);
+                let asked = stream.read(&mut sink).expect("the request");
+                assert!(asked > 0, "the client asks before it is answered");
                 stream.write_all(answer).expect("write");
             }
         });

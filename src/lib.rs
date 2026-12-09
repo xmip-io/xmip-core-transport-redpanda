@@ -58,6 +58,7 @@ use transport::{Arrived, Configured, Directions, Pool, Transport};
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct RedpandaTransport {
     broker: String,
     topic: String,
@@ -252,7 +253,7 @@ impl Transport for RedpandaTransport {
             "redpanda://{}/{}/{}",
             self.broker, self.topic, self.partition
         );
-        Ok(self.reading.hand_up(from, records, most, &origin))
+        self.reading.hand_up(from, records, most, &origin)
     }
 
     fn sending(&self) -> transport::Sending {
