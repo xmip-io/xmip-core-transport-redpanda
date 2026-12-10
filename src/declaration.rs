@@ -1,8 +1,9 @@
 //! This technology's declaration: the transport guide's "The declaration",
 //! `module/core/capability/transport/doc/adding-a-transport.md`. What
-//! secures a connection to a broker is the kafka technology's declaration,
-//! said once for both (`kafka::declaration::SECURITY`); until 2026-12-04
-//! nothing here was kafka's.
+//! kafka's transport reads, which is this technology's too — the topic, the
+//! partition, the offset, the timeout and what secures a connection to a
+//! broker — is the kafka technology's declaration, said once for both;
+//! Redpanda's own are the Admin API's two.
 
 use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 
@@ -12,35 +13,9 @@ use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[
-        Setting {
-            name: "topic",
-            kind: Kind::Text,
-            presence: Presence::Required,
-            meaning: "The topic a Receive Location fetches and a Send Location produces to \
-                      when a target names no topic.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "partition",
-            kind: Kind::Integer {
-                minimum: 0,
-                maximum: 2_147_483_647,
-            },
-            presence: Presence::Optional,
-            meaning: "The partition read and written; partition 0 when left out.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "offset",
-            kind: Kind::Integer {
-                minimum: 0,
-                maximum: i64::MAX,
-            },
-            presence: Presence::Optional,
-            meaning: "The offset a Receive Location starts fetching from; the partition's \
-                      beginning when left out.",
-            applies: Applies::Receive,
-        },
+        kafka::declaration::TOPIC,
+        kafka::declaration::PARTITION,
+        kafka::declaration::OFFSET,
         Setting {
             name: "admin",
             kind: Kind::Address,
@@ -60,12 +35,7 @@ pub const SETTINGS: &Settings = &Settings {
                       out.",
             applies: Applies::Receive,
         },
-        transport::configured::timeout(
-            Applies::Both,
-            None,
-            "How long a broker that stops mid-message is waited on; unbounded when \
-             left out.",
-        ),
+        kafka::declaration::TIMEOUT,
         kafka::declaration::TLS,
         kafka::declaration::TLS_NAME,
         kafka::declaration::SASL,
@@ -73,6 +43,6 @@ pub const SETTINGS: &Settings = &Settings {
     ],
 };
 
-/// This technology's schemes, as [`transport::Configured::SCHEMES`] defines
+/// This technology's schemes, as `transport::Configured::SCHEMES` defines
 /// them.
 pub const SCHEMES: &[&str] = &["redpanda"];

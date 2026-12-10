@@ -1,17 +1,26 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "a Party's bytes are read checked; a test indexes what it built"
+    )
+)]
 
 //! Streams that arrive as Redpanda records, a record a Stream as in the
 //! kafka technology.
 //!
 //! Redpanda is a Kafka broker written to run on one binary without a
 //! coordinator, and on the wire it is Kafka: Metadata, Produce and Fetch on
-//! port 9092, exactly as the kafka technology speaks them, so the client and
-//! the far end here are that crate's. What Redpanda adds is the Admin API on
-//! port 9644 — which brokers there are and whether each is alive or in
-//! maintenance, the state of the cluster configuration — and a Receive
-//! Location that knows the address consults it before taking work: a broker
-//! being drained hands its leadership away, and a fetch made then is a
-//! fetch made twice.
+//! port 9092, exactly as the kafka technology speaks them. So the transport
+//! here is that crate's, speaking as Redpanda (`kafka::Technology`): the
+//! client, the far end, the cursor and the connections are kafka's, written
+//! once. What Redpanda adds is the Admin API on port 9644 — which brokers
+//! there are and whether each is alive or in maintenance, the state of the
+//! cluster configuration — and a Receive Location that knows the address
+//! consults it before taking work: a broker being drained hands its
+//! leadership away, and a fetch made then is a fetch made twice.
 //!
 //! Neither crate creates topics; a topic that is not there is the broker's
 //! to create on first use, or the operator's. A connection is secured as
@@ -34,76 +43,78 @@ pub mod admin;
 pub mod declaration;
 
 #[cfg(feature = "default")]
-use std::net::TcpListener;
-#[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
-pub use admin::{Admin, AdminRequest, AdminSession, Broker, ConfigStatus};
-#[cfg(feature = "default")]
-pub use kafka::{Client, Event, Reading, Record, Security, Session, TopicMetadata};
-#[cfg(feature = "default")]
-use net::Target;
+pub use admin::{Admin, AdminRequest, AdminSession, Broker, ConfigStatus, Maintenance};
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError};
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+use transport::loopback::{FarEnd, Loopback};
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, destination, listening::Listening, socket};
-#[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Pool, Transport};
+use transport::{ArrivalIdentity, Arrived, Configured, Directions, Transport};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
+/// Redpanda, as kafka's transport speaks for it: its name and scheme, its
+/// refusals in its words, and a send's target that names its broker bare,
+/// `host:9092/orders`, beside `redpanda://host:9092/orders`.
 #[cfg(feature = "default")]
+static REDPANDA: kafka::Technology = kafka::Technology {
+    name: "redpanda",
+    package: env!("CARGO_PKG_NAME"),
+    schemes: declaration::SCHEMES,
+    naming: kafka::Naming::SchemeOrBare,
+};
+
+/// Kafka's transport speaking as Redpanda, and the Admin API it consults
+/// before a receive.
+#[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct RedpandaTransport {
-    broker: String,
-    topic: String,
-    partition: i32,
+    /// Kafka's transport, speaking as Redpanda: the protocol, the security,
+    /// the cursor and the connections.
+    kafka: kafka::KafkaTransport,
+    /// The Admin API consulted before a receive, where the `admin` setting
+    /// names one.
     admin: Option<Admin>,
+    /// The node the broker is, as the Admin API numbers it.
     node: i64,
-    client: String,
-    /// The cursor a record's acknowledgement moves and the mark of what was
-    /// handed up, as kafka's ([`Reading`]).
-    reading: Reading,
-    timeout: Option<Duration>,
-    /// The connections a send produces on, as kafka's.
-    producers: Pool<Client>,
-    /// The connection a receive fetches on, as kafka's.
-    fetchers: Pool<Client>,
-    /// How every connection is secured, and the identity it presents, as
-    /// kafka's.
-    security: Arc<Security>,
 }
 
 #[cfg(feature = "default")]
 impl RedpandaTransport {
     /// Speak to the broker at `broker` about `topic`, partition 0, reading
-    /// from its beginning, in the clear.
+    /// from its beginning, in the clear, consulting no Admin API.
     #[must_use]
     pub fn new(broker: impl Into<String>, topic: impl Into<String>) -> Self {
+        Self::over(kafka::KafkaTransport::speaking_as(&REDPANDA, broker, topic))
+    }
+
+    /// Both ends on this machine, as kafka's loopback sets them up. The
+    /// Admin API is not consulted; a send never does.
+    #[must_use]
+    pub fn loopback() -> Self {
+        Self::over(kafka::KafkaTransport::loopback_as(&REDPANDA))
+    }
+
+    /// Over `kafka`, speaking as Redpanda, consulting no Admin API: node 0
+    /// until said.
+    fn over(kafka: kafka::KafkaTransport) -> Self {
         Self {
-            broker: broker.into(),
-            topic: topic.into(),
-            partition: 0,
+            kafka,
             admin: None,
             node: 0,
-            client: "xmip".to_string(),
-            reading: Reading::new(0),
-            timeout: None,
-            producers: Pool::new(),
-            fetchers: Pool::new(),
-            security: Arc::new(Security::plain(env!("CARGO_PKG_NAME"))),
         }
     }
 
-    /// Every connection secured as `security` says.
+    /// The kafka transport this one speaks through: where a far end binds
+    /// and accepts, and where the cursor stands.
     #[must_use]
-    pub fn secured_by(mut self, security: Security) -> Self {
-        self.security = Arc::new(security);
-        self
+    pub const fn kafka(&self) -> &kafka::KafkaTransport {
+        &self.kafka
     }
 
     /// Consult the Admin API at `address`, `host:9644`, before receiving,
@@ -121,57 +132,6 @@ impl RedpandaTransport {
     const fn on_node(mut self, node: i64) -> Self {
         self.node = node;
         self
-    }
-
-    /// This partition rather than 0.
-    #[must_use]
-    pub const fn on_partition(mut self, partition: i32) -> Self {
-        self.partition = partition;
-        self
-    }
-
-    /// Start reading from this offset rather than the beginning.
-    #[must_use]
-    pub fn from_offset(self, offset: i64) -> Self {
-        self.reading.set(offset);
-        self
-    }
-
-    /// The offset the next receive reads from.
-    #[must_use]
-    pub fn cursor(&self) -> i64 {
-        self.reading.cursor()
-    }
-
-    /// Connect to the partition's leader, asking the configured broker who
-    /// that is.
-    ///
-    /// # Errors
-    /// Where no broker could be reached or the topic has no leader.
-    pub fn connect(&self) -> Result<Client> {
-        Client::to_leader(
-            &self.broker,
-            &self.topic,
-            &self.client,
-            self.timeout,
-            &self.security,
-        )
-    }
-
-    /// Bind as the far end clients connect to, and report the address.
-    ///
-    /// # Errors
-    /// Where the address is taken, malformed, or not permitted.
-    pub fn bind(&self) -> Result<(TcpListener, String)> {
-        socket::bind_tcp(&self.broker)
-    }
-
-    /// Accept one client on an already-bound listener.
-    ///
-    /// # Errors
-    /// Where the connection could not be accepted.
-    pub fn accept_one(&self, listener: &TcpListener) -> Result<Session> {
-        Session::accept(listener, self.timeout)
     }
 
     /// Ask the Admin API, where one is configured, whether this node is fit
@@ -205,109 +165,62 @@ impl RedpandaTransport {
         }
         Ok(())
     }
-
-    /// Where a target names the broker and topic itself, or is a topic
-    /// alone on this transport's broker, or empty and this transport's
-    /// topic (`transport::destination::on_server`).
-    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str) {
-        let named = Target::naming_server(Self::SCHEMES, target);
-        destination::on_server(target, named, (&self.broker, &self.topic))
-    }
 }
 
+/// Kafka's answers, speaking as Redpanda; a receive asks the Admin API
+/// first.
 #[cfg(feature = "default")]
 impl Transport for RedpandaTransport {
     fn name(&self) -> &'static str {
-        "redpanda"
+        self.kafka.name()
     }
 
     fn directions(&self) -> Directions {
-        Directions::BOTH
+        self.kafka.directions()
     }
 
     fn arrivals(&self) -> transport::Arrivals {
-        transport::Arrivals::Ordered("a cursor moves only contiguously")
+        self.kafka.arrivals()
     }
 
     fn waiting(&self) -> transport::Waiting {
-        transport::Waiting::Waits("a fetch waits at the broker for a record, up to its wait")
+        self.kafka.waiting()
     }
 
-    /// The records past those already handed up — once the Admin API,
-    /// where consulted, says the node is taking work — fetched on the
-    /// connection the first receive opened to the leader and kept, each
-    /// handed up once by kafka's [`Reading`]: a record below the offset
-    /// asked for, which a Fetch returns with the rest of its batch, is
-    /// skipped; `Accepted` and `Refused` move the cursor past the record,
-    /// `Failed` leaves it and the failed record is fetched again.
+    /// Kafka's receive, once the Admin API, where consulted, says the node
+    /// is taking work.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         self.check_ready()?;
-        let from = self.reading.next();
-        let records = self.fetchers.exchange(
-            self.broker.as_str(),
-            || self.connect(),
-            |client| client.fetch(&self.topic, self.partition, from),
-        )?;
-        let origin = format!(
-            "redpanda://{}/{}/{}",
-            self.broker, self.topic, self.partition
-        );
-        Ok(self.reading.hand_up(from, records, most, &origin))
+        self.kafka.receive_up_to(most)
     }
 
     fn sending(&self) -> transport::Sending {
-        transport::Sending::Gathered("a record batch carries its CRC-32C over the whole of it")
+        self.kafka.sending()
     }
 
-    /// Produce as kafka's send does, the record's key its key.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
-        let bytes: &[u8] = &outgoing.gather()?;
-        self.produce(target, bytes, outgoing.key())
+        self.kafka.send_from(target, outgoing)
     }
 }
 
-#[cfg(feature = "default")]
-impl RedpandaTransport {
-    /// The one send, as kafka's.
-    fn produce(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
-        let (broker, topic) = self.resolve(target);
-        self.producers.exchange(
-            broker,
-            || Client::secured(broker, &self.client, self.timeout, &self.security),
-            |client| {
-                client
-                    .produce(topic, self.partition, key.map(str::as_bytes), bytes)
-                    .map(|_| ())
-            },
-        )
-    }
-}
-
+/// Kafka's, speaking as Redpanda, with the Admin API's two settings and its
+/// connections timed by the node's clock.
 #[cfg(feature = "default")]
 impl Configured for RedpandaTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
 
-    /// The topic setting: the address names only the broker.
-    fn own_target(_address: &str) -> &str {
-        destination::OWN
+    fn own_target(address: &str) -> &str {
+        kafka::KafkaTransport::own_target(address)
     }
 
     fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
-        Some(&mut self.timeout)
+        self.kafka.timeout_kept()
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
-        let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
-        if let Some(partition) = settings.optional_integer("partition") {
-            let partition = i32::try_from(partition)
-                .map_err(|_| TransportError::permanent("the partition is out of range"))?;
-            transport = transport.on_partition(partition);
-        }
-        if let Some(offset) = settings.optional_integer("offset") {
-            transport = transport.from_offset(offset);
-        }
+        let kafka = kafka::KafkaTransport::configured_as(&REDPANDA, address, settings)?;
+        let mut transport = Self::over(kafka);
         if let Some(node) = settings.optional_integer("node") {
             transport = transport.on_node(node);
         }
@@ -323,69 +236,46 @@ impl Configured for RedpandaTransport {
     /// What kafka presents, presented the same way (`kafka::Security`).
     const FRAMES: &'static [transport::Frame] = kafka::KafkaTransport::FRAMES;
 
-    /// The Location's own secret, in the SASL mechanism its `sasl` names,
-    /// as kafka's (`kafka::Security::own`).
     fn own(&self) -> Vec<transport::Form> {
-        self.security.own()
+        self.kafka.own()
     }
 
-    /// Kept for every connection, its secrets read as each connects.
     fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
-        let security = Arc::unwrap_or_clone(self.security).presenting(presenting)?;
-        self.security = Arc::new(security);
+        self.kafka = self.kafka.presenting(presenting)?;
         Ok(self)
     }
 
     /// The Admin API's connections, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16), and
-    /// a session's renewal.
+    /// kafka's session renewal.
     fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.admin = self.admin.map(|admin| admin.timed_by(clock));
-        self.security = Arc::new(Arc::unwrap_or_clone(self.security).timed_by(clock));
+        self.kafka = self.kafka.timed_by(clock);
         self
     }
 }
 
-#[cfg(feature = "default")]
-impl RedpandaTransport {
-    /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, one topic called `probe`. The Admin API is not consulted; a
-    /// send never does.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "probe").timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
+/// Kafka's: on the wire it is Kafka, so the far end is that crate's, one
+/// producer and one record.
 #[cfg(feature = "default")]
 impl Loopback for RedpandaTransport {
     fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the broker delivers it: its headers say who sent it, the peer is the broker",
-        )
+        self.kafka.arrival_identity()
     }
 
-    /// On the wire it is Kafka, so the far end is that crate's: one
-    /// producer, one record.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(
-            kafka::producing(self.timeout),
-            self.bind()?,
-        )))
+        self.kafka.far_end()
     }
 
-    /// A fresh producer to `address`, one record on this transport's topic,
-    /// acknowledged by all in-sync replicas before it returns.
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let mut near = Self::new(address, &self.topic).on_partition(self.partition);
-        near.timeout = self.timeout;
-        near.send(&self.topic, payload)
+        self.kafka.send_to(address, payload)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kafka::{Event, KafkaTransport, Session};
     use std::assert_matches;
     use transport::Refusal;
     use transport::arrived::next_arrival;
@@ -410,15 +300,21 @@ mod tests {
         ];
         let built =
             RedpandaTransport::open("broker:9092", Applies::Receive, &given).expect("configured");
-        assert_eq!(built.topic, "orders");
-        assert_eq!(built.partition, 3);
-        assert_eq!(built.cursor(), 41);
+        let expected = KafkaTransport::speaking_as(&REDPANDA, "broker:9092", "orders")
+            .on_partition(3)
+            .reading_from(41)
+            .timing_out_after(secs(2));
+        assert_eq!(
+            format!("{:?}", built.kafka),
+            format!("{expected:?}"),
+            "the topic, partition, offset and timeout, read as kafka reads them"
+        );
+        assert_eq!(built.kafka.cursor(), 41);
         assert_eq!(
             built.admin.as_ref().map(Admin::address).as_deref(),
             Some("broker:9644")
         );
         assert_eq!(built.node, 2);
-        assert_eq!(built.timeout, Some(secs(2)));
         let Err(refused) = RedpandaTransport::open("broker:9092", Applies::Send, &[]) else {
             panic!("the topic is required");
         };
@@ -437,7 +333,7 @@ mod tests {
         for security in kafka::declaration::SECURITY {
             assert!(declared(security.name), "{}", security.name);
         }
-        assert_eq!(RedpandaTransport::FRAMES, kafka::KafkaTransport::FRAMES);
+        assert_eq!(RedpandaTransport::FRAMES, KafkaTransport::FRAMES);
         let logging_in = |sasl: &str| {
             [
                 given("topic", "orders"),
@@ -448,7 +344,11 @@ mod tests {
         let built =
             RedpandaTransport::open("broker:9092", Applies::Send, &logging_in("SCRAM-SHA-512"))
                 .expect("configured");
-        assert_eq!(built.security.protocol(), "SASL_PLAINTEXT");
+        let secured = format!("{:?}", built.kafka);
+        assert!(
+            secured.contains("protocol: \"SASL_PLAINTEXT\""),
+            "{secured}"
+        );
         assert_eq!(
             built.own(),
             [transport::Form::new(
@@ -468,7 +368,7 @@ mod tests {
     fn a_send_location_produces_to_its_topic_and_a_target_naming_another_wins() {
         use xcore::settings::given;
         let far_end = RedpandaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(2));
-        let (listener, address) = far_end.bind().expect("binding");
+        let (listener, address) = far_end.kafka().bind().expect("binding");
         let location = format!("redpanda://{address}");
         let near = std::thread::spawn(move || {
             let given = [given("topic", "orders"), given("timeout", "2s")];
@@ -476,7 +376,7 @@ mod tests {
             near.send(RedpandaTransport::own_target(&location), b"own")?;
             near.send("invoices", b"other")
         });
-        let mut session = far_end.accept_one(&listener).expect("accepting");
+        let mut session = far_end.kafka().accept_one(&listener).expect("accepting");
         let own = session.next_produce().expect("own").expect("a record");
         assert!(own.origin_uri.contains("/orders/0?"), "{}", own.origin_uri);
         let other = session.next_produce().expect("other").expect("a record");
@@ -491,11 +391,12 @@ mod tests {
     #[test]
     fn the_transport_sends_and_receives_over_kafka_with_its_own_origin() {
         let far_end = RedpandaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(2));
-        let (listener, address) = far_end.bind().expect("binding");
+        let (listener, address) = far_end.kafka().bind().expect("binding");
         let near = std::thread::spawn(move || {
-            let near = RedpandaTransport::new(address.clone(), "orders")
-                .from_offset(1)
-                .timing_out_after(secs(2));
+            let near = RedpandaTransport::over(
+                KafkaTransport::speaking_as(&REDPANDA, address.clone(), "orders").reading_from(1),
+            )
+            .timing_out_after(secs(2));
             near.send(&format!("redpanda://{address}/orders"), b"produced")?;
             near.send(&format!("{address}/orders"), b"again")?;
             let mut arrived = near.receive()?.into_iter();
@@ -504,21 +405,22 @@ mod tests {
                 .next()
                 .expect("offset 2")
                 .refused(Refusal::Forbidden)?;
-            let refused = near.cursor();
+            let refused = near.kafka().cursor();
             arrived.next().expect("offset 3").failed()?;
-            let failed = near.cursor();
+            let failed = near.kafka().cursor();
             let again = next_arrival(near.receive()?, "offset 3 again")?.taken()?;
-            Ok::<_, TransportError>((one, [refused, failed, near.cursor()], again))
+            Ok::<_, TransportError>((one, [refused, failed, near.kafka().cursor()], again))
         });
         // One broker, so one connection for both sends; the receive opens
         // its own.
-        let mut session = far_end.accept_one(&listener).expect("accepting");
+        let mut session = far_end.kafka().accept_one(&listener).expect("accepting");
         for expected in [&b"produced"[..], b"again"] {
             let one = session.next_produce().expect("produce").expect("one");
             assert_eq!(one.bytes, expected);
         }
         drop(session);
         let mut session = far_end
+            .kafka()
             .accept_one(&listener)
             .expect("third")
             .with_records("orders", &[b"zero", b"one", b"two", b"three"]);
@@ -551,7 +453,7 @@ mod tests {
     fn a_node_in_maintenance_takes_no_work_until_it_is_out() {
         let (admin_listener, admin_address) = AdminSession::bind("127.0.0.1:0").expect("bind");
         let far_end = RedpandaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(2));
-        let (listener, address) = far_end.bind().expect("binding");
+        let (listener, address) = far_end.kafka().bind().expect("binding");
         let near = std::thread::spawn(move || {
             let near = RedpandaTransport::new(address, "orders")
                 .timing_out_after(secs(2))
@@ -590,6 +492,7 @@ mod tests {
             .serve_one(&admin_listener)
             .expect("second look");
         let mut session = far_end
+            .kafka()
             .accept_one(&listener)
             .expect("accepting")
             .with_records("orders", &[b"one"]);
@@ -608,7 +511,7 @@ mod tests {
     fn a_thousand_receives_connect_once_and_a_connection_the_broker_closed_is_replaced() {
         const RECEIVES: usize = 1000;
         let far_end = RedpandaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(5));
-        let (listener, address) = far_end.bind().expect("binding");
+        let (listener, address) = far_end.kafka().bind().expect("binding");
         let near = RedpandaTransport::new(address, "orders").timing_out_after(secs(5));
         let fetched = |session: &mut Session, from: i64| {
             let event = session.next_event().expect("fetch");
@@ -631,10 +534,11 @@ mod tests {
                     record.taken()?;
                     arrived += 1;
                 }
-                Ok::<_, transport::TransportError>(arrived)
+                Ok::<_, TransportError>(arrived)
             });
             // One connection for every fetch: one session accepted.
             let mut session = far_end
+                .kafka()
                 .accept_one(&listener)
                 .expect("accepting")
                 .with_records("orders", &[b"zero"]);
@@ -644,14 +548,19 @@ mod tests {
             }
             drop(session);
             let mut again = far_end
+                .kafka()
                 .accept_one(&listener)
                 .expect("a new connection")
                 .with_records("orders", &[b"zero", b"one"]);
             fetched(&mut again, 1);
             assert_eq!(receiver.join().expect("thread").expect("fetched"), 2);
         });
-        assert_eq!(near.cursor(), 2);
-        assert_eq!(near.fetchers.opened(), 2);
+        assert_eq!(near.kafka().cursor(), 2);
+        let kept = format!("{:?}", near.kafka());
+        assert!(
+            kept.contains("fetchers: Pool { opened: 2,"),
+            "two fetch connections opened: {kept}"
+        );
     }
 
     #[test]
@@ -660,8 +569,8 @@ mod tests {
         let arrived = loopback.round(b"record").expect("round");
         assert_eq!(arrived.bytes, b"record");
         assert!(arrived.origin_uri.ends_with("/probe/0?offset=0"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # xmip-core-transport-redpanda
 
-Redpanda transport: the Kafka wire protocol to a Redpanda broker, one record one Stream as in the kafka technology. A Receive Location fetches on from its cursor, from the leader of the topic's partition 0 whatever its partition (open problem 305); a Send Location produces to a topic. The client, the far end and the security are the kafka technology's, so the protocol is written once; what is Redpanda's own is its Admin API, consulted before a Receive Location takes work. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Redpanda transport: the Kafka wire protocol to a Redpanda broker, one record one Stream as in the kafka technology. A Receive Location fetches on from its cursor, from the leader of the topic's partition 0 whatever its partition (open problem 305); a Send Location produces to a topic. Its transport is the kafka technology's, speaking as Redpanda (`kafka::Technology`): the client, the far end, the security, the cursor and the connections, so the protocol is written once. What is Redpanda's own is its name, its scheme, and its Admin API, consulted before a Receive Location takes work. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 ## The Admin API
 
@@ -10,7 +10,7 @@ Neither this crate nor the kafka technology creates topics: a topic that is not 
 
 ## Sending and receiving
 
-A Send Location produces on a connection kept per broker (`transport::Pool`), to the topic its `topic` setting names, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::on_server` reads as that topic. A target naming another still wins — `invoices`, or `redpanda://host:9092/invoices`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net) (ADR-0064, amendment 2026-11-10).
+A Send Location produces on a connection kept per broker (`transport::Pool`), to the topic its `topic` setting names, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::on_server` reads as that topic. A target naming another still wins — `invoices`, `redpanda://host:9092/invoices` or `host:9092/invoices`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net) (ADR-0064, amendment 2026-11-10).
 
 A Receive Location fetches on a connection to the partition's leader, found by the kafka technology's `Client::to_leader` on its first receive and kept; a connection the broker closed is replaced, and the leader asked again.
 
@@ -30,7 +30,7 @@ A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`) carries
 
 ## The declaration
 
-`src/declaration.rs` declares the settings and the scheme `redpanda`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The four that secure a connection, `tls`, `tls_name`, `sasl` and `user`, are the kafka technology's declaration (`kafka::declaration::SECURITY`), said once for both and taken through kafka's own `declaration` feature.
+`src/declaration.rs` declares the settings and the scheme `redpanda`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). All but the Admin API's two, `admin` and `node`, are what the kafka technology's transport reads, from its declaration (`kafka::declaration::TOPIC`, `PARTITION`, `OFFSET` and `TIMEOUT`, and the four that secure a connection, `SECURITY`), said once for both and taken through kafka's own `declaration` feature.
 
 | setting | side | default | what it sets |
 | --- | --- | --- | --- |

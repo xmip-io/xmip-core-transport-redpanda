@@ -13,10 +13,11 @@
 use std::assert_matches;
 use std::time::Duration;
 
+use kafka::Event;
 use transport::Configured;
 use transport::Transport;
 use xcore::latency::Rounds;
-use xmip_core_transport_redpanda::{Event, RedpandaTransport};
+use xmip_core_transport_redpanda::RedpandaTransport;
 
 /// What a fetch wakes where a plain wake wakes one: the far end at the
 /// request, and this end at its answer.
@@ -30,7 +31,7 @@ fn secs(n: u64) -> Duration {
 fn a_thousand_fetches_take_a_millisecond_each_at_most() {
     const RECEIVES: usize = 1000;
     let far_end = RedpandaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(5));
-    let (listener, address) = far_end.bind().expect("binding");
+    let (listener, address) = far_end.kafka().bind().expect("binding");
     let near = RedpandaTransport::new(address, "orders").timing_out_after(secs(5));
     std::thread::scope(|scope| {
         let receiver = scope.spawn(|| {
@@ -48,6 +49,7 @@ fn a_thousand_fetches_take_a_millisecond_each_at_most() {
             Ok::<_, transport::TransportError>((rounds, arrived))
         });
         let mut session = far_end
+            .kafka()
             .accept_one(&listener)
             .expect("accepting")
             .with_records("orders", &[b"zero"]);
