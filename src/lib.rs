@@ -55,7 +55,7 @@ pub use kafka::{Client, Event, Reading, Record, Security, Session, TopicMetadata
 #[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
-use transport::error::{Result, TransportError};
+use transport::error::{Result, TransportError, fitting};
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
@@ -315,15 +315,7 @@ impl Configured for RedpandaTransport {
         let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
         let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
         if let Some(partition) = settings.optional_integer("partition") {
-            #[expect(
-                clippy::map_err_ignore,
-                reason = "configuration is refused in words, the partition named, never a panic"
-            )]
-            let partition = i32::try_from(partition).map_err(|_| {
-                TransportError::permanent(format!(
-                    "partition {partition} is past what Kafka numbers"
-                ))
-            })?;
+            let partition = fitting(partition, "a partition past what Kafka numbers")?;
             transport = transport.on_partition(partition);
         }
         if let Some(offset) = settings.optional_integer("offset") {
