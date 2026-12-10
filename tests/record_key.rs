@@ -3,16 +3,17 @@
 
 use std::thread;
 
+use kafka::Session;
 use transport::Transport;
 use transport::loopback::LOOPBACK_TIMEOUT;
-use xmip_core_transport_redpanda::{RedpandaTransport, Session};
+use xmip_core_transport_redpanda::RedpandaTransport;
 
 /// A Journey's identifier, as the runtime hands it.
 const KEY: &str = "0b6f5a52-7c1e-4d0a-9a4e-3f1d2c8b9e70";
 
 #[test]
 fn a_keyed_record_carries_the_journey_id_as_its_key_on_every_attempt() {
-    let (listener, address) = RedpandaTransport::loopback().bind().expect("bound");
+    let (listener, address) = RedpandaTransport::loopback().kafka().bind().expect("bound");
     let sender = thread::spawn(move || {
         let near = RedpandaTransport::new(address, "probe");
         near.send_from("probe", transport::Outgoing::held(b"order").keyed(KEY))?;

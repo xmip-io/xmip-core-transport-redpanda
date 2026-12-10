@@ -12,27 +12,38 @@ path = "src/lib.rs"
 
 [dependencies]
 # A Technology depends on its parent Capability, never the reverse
-# (repository-model.md). Redpanda speaks Kafka on the wire, so the client and
-# the far end come from the kafka technology; the Admin API is JSON over
-# HTTP, asked on the http technology's kept connections and judged by its
-# status rule, and serde_json reads it. Its declaration takes the
-# capability's `timeout` (`transport::configured::timeout`), and the
-# settings that secure a connection to a broker from the kafka
-# technology's declaration (`kafka::declaration::SECURITY`), said once for
-# both: built with its `declaration` feature, kafka is its declaration alone.
-transport = { workspace = true }
+# (repository-model.md): the traits the code implements. The declaration
+# takes nothing of it, so the code alone links it.
+transport = { workspace = true, optional = true }
 # The settings this technology declares (xcore::settings), read through
 # transport::Configured (ADR-0064, amendment 2026-09-26).
 xcore = { workspace = true }
+# Redpanda speaks Kafka on the wire, so its transport is the kafka
+# technology's, speaking as Redpanda (`kafka::Technology`). Its declaration
+# takes what that transport reads from the kafka technology's declaration,
+# said once for both: built with its `declaration` feature, kafka is its
+# declaration alone.
 kafka = { workspace = true, default-features = false }
+# The Admin API is HTTP/1.1, asked on the http technology's kept
+# connections and judged by its status rule.
 http = { workspace = true, optional = true }
+# The Admin API's address (`net::Endpoint`), and the estate's one HTTP/1.1
+# codec, which its far end writes and reads with (`net::http`).
 net = { workspace = true, optional = true }
+# The Admin API answers JSON.
 serde_json = { version = "1", optional = true }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "kafka/default", "dep:http", "dep:net", "dep:serde_json"]
+default = [
+    "declaration",
+    "kafka/default",
+    "dep:transport",
+    "dep:http",
+    "dep:net",
+    "dep:serde_json",
+]
 # The declaration alone, the kafka technology's with it.
 declaration = ["kafka/declaration"]
 # A Location's `tls = true`: the kafka technology's TLS. Without it,
