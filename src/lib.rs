@@ -179,6 +179,12 @@ impl Transport for RedpandaTransport {
         self.kafka.directions()
     }
 
+    fn checkpoint_scope(&self) -> Option<Vec<String>> {
+        self.kafka.checkpoint_scope()
+    }
+    fn restore_position(&self, position: &str) -> Result<()> {
+        self.kafka.restore_position(position)
+    }
     fn arrivals(&self) -> transport::Arrivals {
         self.kafka.arrivals()
     }
