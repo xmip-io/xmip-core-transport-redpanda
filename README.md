@@ -44,6 +44,7 @@ A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`) carries
 | `tls_name` | both | optional | the name the broker's certificate must carry |
 | `sasl` | both | optional | the SASL mechanism a connection logs in by |
 | `user` | both | optional | the user PLAIN and SCRAM log in as |
+| `scram_iterations` | both | 1000000 | the most iterations a broker may ask a SCRAM password to be hashed with |
 
 ## Verification
 

@@ -40,6 +40,7 @@ pub const SETTINGS: &Settings = &Settings {
         kafka::declaration::TLS_NAME,
         kafka::declaration::SASL,
         kafka::declaration::USER,
+        kafka::declaration::SCRAM_ITERATIONS,
     ],
 };
 
