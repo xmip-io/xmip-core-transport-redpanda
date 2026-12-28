@@ -24,11 +24,10 @@ xcore = { workspace = true }
 # said once for both: built with its `declaration` feature, kafka is its
 # declaration alone.
 kafka = { workspace = true, default-features = false }
-# The Admin API is HTTP/1.1, asked on the http technology's kept
-# connections and judged by its status rule.
+# The Admin API's answers are judged by the http technology's status rule.
 http = { workspace = true, optional = true }
 # The Admin API's address (`net::Endpoint`), and the estate's one HTTP/1.1
-# codec, which its far end writes and reads with (`net::http`).
+# codec, which both its sides write and read with (`net::http`).
 net = { workspace = true, optional = true }
 # The Admin API answers JSON.
 serde_json = { version = "1", optional = true }
@@ -63,6 +62,9 @@ test = false
 # The loopback payloads the tests drive, from the capability's test
 # support and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The certificates the Admin API's far end presents and asks for
+# (`tls::fixture::signed`): test support, never a production build.
+tls = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

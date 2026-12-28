@@ -1,8 +1,15 @@
 //! The Redpanda Admin API, on port 9644: what a Redpanda broker says about
-//! itself that a Kafka broker does not. JSON over HTTP/1.1, asked on the
-//! http technology's kept connections ([`Connections`]) and judged by its
-//! status rule (`http::status`); the far end writes and reads with the
-//! estate's one HTTP/1.1 codec, `net::http`.
+//! itself that a Kafka broker does not. JSON over HTTP/1.1, by the
+//! estate's one codec, `net::http`, either side, and judged by the http
+//! technology's status rule (`http::status`).
+//!
+//! **Secured as the Location says**, apart from its Kafka connections, since
+//! a broker secures the two listeners apart: in Xmip's TLS under
+//! `admin_tls`, by the kafka technology's code for a connection
+//! (`kafka::Security`), a client certificate presented where the API asks
+//! for one; and logged in by HTTP Basic under `admin_login`, the
+//! Location's own secret read as each request is made and said by the
+//! mechanism's module (ADR-0068).
 //!
 //! Three calls, the ones a Location consults before taking work: the
 //! brokers and whether each is alive or draining, the cluster
@@ -10,17 +17,23 @@
 //! The far end, [`AdminSession`], answers those three from memory so a test
 //! and the System Tests can stand in for a broker.
 
-use std::net::TcpListener;
-use std::sync::Arc;
+use std::io::BufReader;
+use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use http::endpoint::{Connections, Offer};
-use net::Endpoint;
-use net::http::{Request, Response};
+use kafka::Security;
+use kafka::security::Duplex;
+use net::http::{Request, Response, Streamed};
 use serde_json::{Value, json};
-use transport::error::{Result, protocol_error};
-use transport::socket;
-use xcore::Clock;
+use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::pool::{Pooled, quiet};
+use transport::presenting::{said_in, without_user};
+use transport::{Form, Frame, Pool, Presenting, socket};
+
+/// The form the Location's own secret logs in to the API in: HTTP Basic.
+pub(crate) const BASIC: Form = Form::new(Frame::Authorization, "Basic");
+
+const TECHNOLOGY: &str = env!("CARGO_PKG_NAME");
 
 /// One broker as `GET /v1/brokers` describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,39 +67,154 @@ pub enum Maintenance {
     Leave,
 }
 
-/// The client's side: the API's address read once, and the connections
-/// kept to it between calls.
+/// The client's side: the API's address, how it is connected to and logged
+/// in to, and the connections kept to it between calls.
 #[derive(Debug)]
 pub struct Admin {
-    endpoint: Endpoint,
+    address: String,
     timeout: Option<Duration>,
-    connections: Connections,
+    security: Security,
+    /// The user logged in as, and the secret presented for it, where the
+    /// Location logs in.
+    login: Option<Login>,
+    connections: Pool<Kept>,
+}
+
+#[derive(Debug)]
+struct Login {
+    user: String,
+    presenting: Option<Presenting>,
+}
+
+/// A connection kept open between calls, TLS or not.
+struct Kept {
+    connection: BufReader<Box<dyn Duplex>>,
+    /// The socket beneath, which says whether the API closed it.
+    socket: TcpStream,
+    /// Whether its last answer left it open for the next call.
+    open: bool,
+}
+
+impl Pooled for Kept {
+    fn usable(&mut self) -> bool {
+        self.open && self.connection.buffer().is_empty() && quiet(&self.socket)
+    }
+}
+
+impl Kept {
+    fn exchange(&mut self, request: &Request) -> Result<Response> {
+        let body = Streamed::held(&request.body);
+        let (answer, open) = net::http::exchange_kept(&mut self.connection, request, body)?;
+        self.open = open;
+        Ok(answer)
+    }
 }
 
 impl Admin {
-    /// Speak to the Admin API at `address`, `host:9644`.
+    /// Speak to the Admin API at `address`, `host:9644`, connecting as
+    /// `security` says.
     ///
     /// # Errors
     /// Where `address` is not a host and port.
-    pub fn new(address: &str, timeout: Option<Duration>) -> Result<Self> {
+    pub fn new(address: &str, timeout: Option<Duration>, security: Security) -> Result<Self> {
+        // Read as an address once, so that a wrong one is refused here.
+        let address = net::Endpoint::parse(&format!("http://{address}"))?.address();
         Ok(Self {
-            endpoint: Endpoint::parse(&format!("http://{address}"))?,
+            address,
             timeout,
-            connections: Connections::new(),
+            security,
+            login: None,
+            connections: Pool::new(),
         })
     }
 
-    /// The same, its connections' spans counted on `clock`, the node's.
+    /// The same, logging in to every request as `user`, by the secret the
+    /// Location is handed ([`Admin::presenting`]).
     #[must_use]
-    pub fn timed_by(mut self, clock: &Arc<dyn Clock>) -> Self {
-        self.connections = self.connections.timed_by(clock);
+    pub fn logging_in(mut self, user: impl Into<String>) -> Self {
+        self.login = Some(Login {
+            user: user.into(),
+            presenting: None,
+        });
         self
+    }
+
+    /// The same, handed `presenting`: its certificate in TLS, and the
+    /// Location's own secret where it logs in.
+    ///
+    /// # Errors
+    /// Where it logs in and what is handed goes out in no HTTP
+    /// `Authorization`, or no user is named to present it for.
+    pub fn presenting(mut self, presenting: &Presenting) -> Result<Self> {
+        if let Some(login) = &mut self.login {
+            let Some((held, _)) = presenting.framed(Frame::Authorization) else {
+                return Err(TransportError::permanent(format!(
+                    "{TECHNOLOGY}: the Location logs in to the Admin API by HTTP Basic \
+                     (admin_login = true), which its own secret does, and {} does not",
+                    presenting.whose()
+                )));
+            };
+            if held.user(&login.user).is_empty() {
+                return Err(without_user(held, "user"));
+            }
+            login.presenting = Some(presenting.clone());
+        }
+        let tls = self.security.channel(&self.address).is_protected();
+        self.security = self.security.beside(tls, Some(presenting.clone()))?;
+        Ok(self)
+    }
+
+    /// Whether what it logs in with stays with the two ends: in TLS, or on
+    /// this machine.
+    pub(crate) fn keeps_a_secret(&self) -> bool {
+        self.security.channel(&self.address).keeps_a_secret()
+    }
+
+    /// Whether it logs in.
+    pub(crate) const fn logs_in(&self) -> bool {
+        self.login.is_some()
     }
 
     /// The API's address, `host:9644`.
     #[must_use]
-    pub fn address(&self) -> String {
-        self.endpoint.address()
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// What this request logs in with, its secret read now.
+    fn authorization(&self) -> Result<Option<String>> {
+        let Some(login) = &self.login else {
+            return Ok(None);
+        };
+        let channel = self.security.channel(&self.address);
+        let presenting = login.presenting.as_ref();
+        said_in(
+            presenting,
+            Frame::Authorization,
+            &login.user,
+            &channel,
+            TECHNOLOGY,
+        )?
+        .map(Some)
+        .ok_or_else(|| {
+            TransportError::permanent(format!(
+                "{TECHNOLOGY}: the Location logs in to the Admin API (admin_login = true) \
+                     and names no secret to present"
+            ))
+        })
+    }
+
+    fn connected(&self) -> Result<Kept> {
+        let tcp = socket::connect_tcp(&self.address, self.timeout)?;
+        let socket = tcp
+            .try_clone()
+            .map_err(|e| classify("keeping the socket", &e))?;
+        let host = net::authority::host_of(&self.address);
+        Ok(Kept {
+            connection: BufReader::new(self.security.wrap(host, tcp)?),
+            socket,
+            open: true,
+        })
     }
 
     /// Every broker in the cluster.
@@ -155,12 +283,17 @@ impl Admin {
     }
 
     fn call(&self, method: &str, path: &str) -> Result<Value> {
-        let request = Request::new(method, path)
-            .header("Host", &self.endpoint.address())
+        let mut request = Request::new(method, path)
+            .header("Host", &self.address)
             .header("Accept", "application/json");
-        let answer =
-            self.connections
-                .exchange(&self.endpoint, self.timeout, Offer::Http11, &request)?;
+        if let Some(authorization) = self.authorization()? {
+            request = request.header("Authorization", &authorization);
+        }
+        let answer = self.connections.exchange(
+            self.address.as_str(),
+            || self.connected(),
+            |kept| kept.exchange(&request),
+        )?;
         let answer = http::status::judge(
             "the Admin API",
             answer,
@@ -180,7 +313,14 @@ impl Admin {
 pub struct AdminRequest {
     pub method: String,
     pub path: String,
+    /// What it logged in with, as it came.
+    pub authorization: Option<String>,
+    /// What a TLS handshake proved of the client.
+    pub observed: Vec<(String, String)>,
 }
+
+/// A client's connection, and what its TLS handshake proved of it.
+type Answering = (Box<dyn Duplex>, Vec<(String, String)>);
 
 /// The API's side, from memory: one cluster of brokers, each in or out of
 /// maintenance as the requests leave it.
@@ -189,6 +329,11 @@ pub struct AdminSession {
     brokers: Vec<Broker>,
     config_version: i64,
     timeout: Option<Duration>,
+    /// The `Authorization` every request must hold, where one is asked for.
+    requires: Option<String>,
+    /// What answers in TLS, where the API does.
+    #[cfg(feature = "tls")]
+    guard: Option<transport::Guard>,
 }
 
 impl AdminSession {
@@ -204,7 +349,26 @@ impl AdminSession {
             }],
             config_version: 1,
             timeout,
+            requires: None,
+            #[cfg(feature = "tls")]
+            guard: None,
         }
+    }
+
+    /// Refuse with 401 every request without this `Authorization`, as a
+    /// broker does under `admin_api_require_auth`.
+    #[must_use]
+    pub fn requiring(mut self, authorization: impl Into<String>) -> Self {
+        self.requires = Some(authorization.into());
+        self
+    }
+
+    /// Answer in TLS, through `guard`, the node's.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn guarded(mut self, guard: transport::Guard) -> Self {
+        self.guard = Some(guard);
+        self
     }
 
     /// These brokers rather than the one.
@@ -236,10 +400,17 @@ impl AdminSession {
     /// HTTP.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<AdminRequest> {
         let (stream, _) = socket::accept_tcp(listener, self.timeout)?;
-        let (mut reader, mut writer) = socket::split(stream)?;
-        let asked = net::http::read_request(&mut reader)?
+        #[cfg(feature = "tls")]
+        let (connection, observed) = self.answered(stream)?;
+        #[cfg(not(feature = "tls"))]
+        let (connection, observed): Answering = (Box::new(stream), Vec::new());
+        let mut connection = BufReader::new(connection);
+        let asked = net::http::read_request(&mut connection)?
             .ok_or_else(|| protocol_error("a connection that sent no request"))?;
+        let authorization = asked.header_value("Authorization").map(str::to_owned);
         let request = AdminRequest {
+            authorization,
+            observed,
             method: asked.method,
             path: asked.path,
         };
@@ -249,11 +420,25 @@ impl AdminSession {
             .header("Content-Type", "application/json")
             .header("Connection", "close")
             .body(body.to_string().as_bytes());
-        net::http::write_response(&mut writer, &answer)?;
+        net::http::write_response(connection.get_mut(), &answer)?;
         Ok(request)
     }
 
+    /// `stream` in TLS where the session answers in it, and what its
+    /// handshake proved of the client.
+    #[cfg(feature = "tls")]
+    fn answered(&self, stream: TcpStream) -> Result<Answering> {
+        if let Some(guard) = &self.guard {
+            let (guarded, observed) = guard.answer(stream)?;
+            return Ok((Box::new(guarded), observed));
+        }
+        Ok((Box::new(stream), Vec::new()))
+    }
+
     fn answer(&mut self, request: &AdminRequest) -> (u16, Value) {
+        if self.requires.is_some() && self.requires != request.authorization {
+            return (401, json!({ "message": "Unauthorized" }));
+        }
         let segments: Vec<&str> = request.path.trim_matches('/').split('/').collect();
         match (request.method.as_str(), segments.as_slice()) {
             ("GET", ["v1", "brokers"]) => (200, self.brokers_json()),
@@ -309,17 +494,21 @@ impl AdminSession {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use transport::TransportError;
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    /// The API at `address`, in the clear and logged in to by nothing.
+    fn admin(address: &str) -> Result<Admin> {
+        Admin::new(address, Some(secs(2)), Security::plain(TECHNOLOGY))
     }
 
     #[test]
     fn the_three_calls_are_answered_and_maintenance_sticks() {
         let (listener, address) = AdminSession::bind("127.0.0.1:0").expect("bind");
         let client = std::thread::spawn(move || {
-            let admin = Admin::new(&address, Some(secs(2)))?;
+            let admin = admin(&address)?;
             let before = admin.brokers()?;
             admin.maintenance(0, Maintenance::Enter)?;
             let during = admin.brokers()?;
@@ -364,13 +553,13 @@ mod tests {
                 stream.write_all(answer).expect("write");
             }
         });
-        let admin = Admin::new(&address, Some(secs(2))).expect("an address");
+        let admin = admin(&address).expect("an address");
         assert!(!admin.brokers().expect_err("not json").retryable);
         assert!(admin.brokers().expect_err("503").retryable);
         assert!(!admin.brokers().expect_err("not http").retryable);
         let (listener, address) = AdminSession::bind("127.0.0.1:0").expect("bind");
         std::thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(address).expect("connect");
+            let mut stream = TcpStream::connect(address).expect("connect");
             stream.write_all(b"\r\n").expect("write");
         });
         let mut session = AdminSession::new(Some(secs(2)));

@@ -27,6 +27,7 @@
 //! the kafka technology secures it, by the same settings and the same code
 //! (`kafka::Security`): TLS, Xmip's own, presenting a Party's or Xmip's own
 //! certificate, and a SASL login by PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512.
+//! The Admin API is secured apart, as a broker secures it ([`admin`]).
 //!
 //! The origin URI carries what the fetch knew:
 //! `redpanda://broker/orders/0?offset=41`. A send target is
@@ -44,8 +45,6 @@ pub mod declaration;
 
 #[cfg(feature = "default")]
 use std::sync::Arc;
-#[cfg(feature = "default")]
-use std::time::Duration;
 
 #[cfg(feature = "default")]
 pub use admin::{Admin, AdminRequest, AdminSession, Broker, ConfigStatus, Maintenance};
@@ -87,7 +86,7 @@ pub struct RedpandaTransport {
 #[cfg(feature = "default")]
 impl RedpandaTransport {
     /// Speak to the broker at `broker` about `topic`, partition 0, reading
-    /// from its beginning, in the clear, consulting no Admin API.
+    /// from the oldest record it keeps, in the clear, consulting no Admin API.
     #[must_use]
     pub fn new(broker: impl Into<String>, topic: impl Into<String>) -> Self {
         Self::over(kafka::KafkaTransport::speaking_as(&REDPANDA, broker, topic))
@@ -117,14 +116,10 @@ impl RedpandaTransport {
         &self.kafka
     }
 
-    /// Consult the Admin API at `address`, `host:9644`, before receiving,
-    /// on connections kept to it, asked within `timeout`.
-    ///
-    /// # Errors
-    /// Where `address` is not a host and port.
-    fn with_admin(mut self, address: &str, timeout: Option<Duration>) -> Result<Self> {
-        self.admin = Some(Admin::new(address, timeout)?);
-        Ok(self)
+    /// Consult `admin` before receiving.
+    fn with_admin(mut self, admin: Admin) -> Self {
+        self.admin = Some(admin);
+        self
     }
 
     /// The node the broker is, as the Admin API numbers it; 0 until said.
@@ -200,8 +195,16 @@ impl Transport for RedpandaTransport {
         self.kafka.receive_up_to(most)
     }
 
+    fn stop_waiting(&self) {
+        self.kafka.stop_waiting();
+    }
+
     fn sending(&self) -> transport::Sending {
         self.kafka.sending()
+    }
+
+    fn taking(&self) -> transport::Taking {
+        self.kafka.taking()
     }
 
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
@@ -209,8 +212,7 @@ impl Transport for RedpandaTransport {
     }
 }
 
-/// Kafka's, speaking as Redpanda, with the Admin API's two settings and its
-/// connections timed by the node's clock.
+/// Kafka's, speaking as Redpanda, with the Admin API's four settings.
 #[cfg(feature = "default")]
 impl Configured for RedpandaTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
@@ -230,32 +232,63 @@ impl Configured for RedpandaTransport {
         if let Some(node) = settings.optional_integer("node") {
             transport = transport.on_node(node);
         }
+        let asked = |name| settings.optional_boolean(name).unwrap_or(false);
+        let (tls, login) = (asked("admin_tls"), asked("admin_login"));
+        let Some(admin) = settings.optional_text("admin") else {
+            if tls || login {
+                return Err(TransportError::permanent(format!(
+                    "{}: the Location says how to reach the Admin API (admin_tls or \
+                     admin_login) and names no \"admin\" address",
+                    env!("CARGO_PKG_NAME")
+                )));
+            }
+            return Ok(transport);
+        };
         // The Admin API is asked within the Location's timeout, which `open`
         // hands the transport itself once it is built.
-        if let Some(admin) = settings.optional_text("admin") {
-            let timeout = settings.optional_duration(transport::configured::TIMEOUT);
-            transport = transport.with_admin(admin, timeout)?;
+        let timeout = settings.optional_duration(transport::configured::TIMEOUT);
+        let security = transport.kafka.security().beside(tls, None)?;
+        let mut admin = Admin::new(admin, timeout, security)?;
+        if login {
+            if !admin.keeps_a_secret() {
+                return Err(TransportError::permanent(format!(
+                    "{}: the Location logs in to the Admin API at {} (admin_login = true) in the \
+                     clear, where anyone on the way reads the password: set admin_tls = true",
+                    env!("CARGO_PKG_NAME"),
+                    admin.address()
+                )));
+            }
+            admin = admin.logging_in(settings.optional_text("user").unwrap_or_default());
         }
-        Ok(transport)
+        Ok(transport.with_admin(admin))
     }
 
     /// What kafka presents, presented the same way (`kafka::Security`).
     const FRAMES: &'static [transport::Frame] = kafka::KafkaTransport::FRAMES;
 
+    /// Kafka's, and HTTP Basic where the Location logs in to the Admin API.
     fn own(&self) -> Vec<transport::Form> {
-        self.kafka.own()
+        let mut forms = self.kafka.own();
+        if self.admin.as_ref().is_some_and(Admin::logs_in) {
+            forms.push(admin::BASIC);
+        }
+        forms
     }
 
+    /// Handed to both: to Kafka unless it is a secret for the Admin API
+    /// alone.
     fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
-        self.kafka = self.kafka.presenting(presenting)?;
+        if let Some(admin) = self.admin {
+            self.admin = Some(admin.presenting(&presenting)?);
+        }
+        if presenting.first().forms() != [admin::BASIC] {
+            self.kafka = self.kafka.presenting(presenting)?;
+        }
         Ok(self)
     }
 
-    /// The Admin API's connections, an HTTP/2 one's frames in a span
-    /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16), and
-    /// kafka's session renewal.
+    /// Kafka's session renewal and its group's heartbeat.
     fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
-        self.admin = self.admin.map(|admin| admin.timed_by(clock));
         self.kafka = self.kafka.timed_by(clock);
         self
     }
@@ -283,6 +316,7 @@ mod tests {
     use super::*;
     use kafka::{Event, KafkaTransport, Session};
     use std::assert_matches;
+    use std::time::Duration;
     use transport::Refusal;
     use transport::arrived::next_arrival;
     use transport::payload::{edge_payloads, sized_payloads};
@@ -317,7 +351,7 @@ mod tests {
         );
         assert_eq!(built.kafka.cursor(), 41);
         assert_eq!(
-            built.admin.as_ref().map(Admin::address).as_deref(),
+            built.admin.as_ref().map(Admin::address),
             Some("broker:9644")
         );
         assert_eq!(built.node, 2);
@@ -455,6 +489,12 @@ mod tests {
         assert_eq!(far_end.name(), "redpanda");
     }
 
+    /// The Admin API at `address`, in the clear.
+    fn asked(address: &str) -> Result<Admin> {
+        let plain = kafka::Security::plain(REDPANDA.package);
+        Admin::new(address, Some(secs(2)), plain)
+    }
+
     #[test]
     fn a_node_in_maintenance_takes_no_work_until_it_is_out() {
         let (admin_listener, admin_address) = AdminSession::bind("127.0.0.1:0").expect("bind");
@@ -463,7 +503,7 @@ mod tests {
         let near = std::thread::spawn(move || {
             let near = RedpandaTransport::new(address, "orders")
                 .timing_out_after(secs(2))
-                .with_admin(&admin_address, Some(secs(2)))?;
+                .with_admin(asked(&admin_address)?);
             let refused = near.receive().expect_err("draining");
             let arrived = near
                 .receive()?
@@ -476,7 +516,7 @@ mod tests {
             let unknown = RedpandaTransport::new("127.0.0.1:1", "orders")
                 .on_node(7)
                 .timing_out_after(secs(2))
-                .with_admin(&admin_address, Some(secs(2)))?
+                .with_admin(asked(&admin_address)?)
                 .check_ready()
                 .expect_err("no node 7");
             Ok::<_, TransportError>((refused, arrived, unknown))
