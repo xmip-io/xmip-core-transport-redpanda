@@ -284,10 +284,10 @@ impl Admin {
 
     fn call(&self, method: &str, path: &str) -> Result<Value> {
         let mut request = Request::new(method, path)
-            .header("Host", &self.address)
-            .header("Accept", "application/json");
+            .header(codec::header::HOST, &self.address)
+            .header(codec::header::ACCEPT, codec::mime::JSON);
         if let Some(authorization) = self.authorization()? {
-            request = request.header("Authorization", &authorization);
+            request = request.header(codec::header::AUTHORIZATION, &authorization);
         }
         let answer = self.connections.exchange(
             self.address.as_str(),
@@ -407,7 +407,9 @@ impl AdminSession {
         let mut connection = BufReader::new(connection);
         let asked = net::http::read_request(&mut connection)?
             .ok_or_else(|| protocol_error("a connection that sent no request"))?;
-        let authorization = asked.header_value("Authorization").map(str::to_owned);
+        let authorization = asked
+            .header_value(codec::header::AUTHORIZATION)
+            .map(str::to_owned);
         let request = AdminRequest {
             authorization,
             observed,
@@ -417,8 +419,8 @@ impl AdminSession {
         let (code, body) = self.answer(&request);
         // One request a connection, and the client told so.
         let answer = Response::new(code)
-            .header("Content-Type", "application/json")
-            .header("Connection", "close")
+            .header(codec::header::CONTENT_TYPE, codec::mime::JSON)
+            .header(codec::header::CONNECTION, "close")
             .body(body.to_string().as_bytes());
         net::http::write_response(connection.get_mut(), &answer)?;
         Ok(request)
